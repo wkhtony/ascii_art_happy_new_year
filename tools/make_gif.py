@@ -29,23 +29,24 @@ from main import Scene, build_status  # noqa: E402
 # ---------------------------------------------------------------------------
 # ANSI 顏色 -> RGB
 # ---------------------------------------------------------------------------
+# macOS Terminal.app 預設 ANSI 16 色（Basic / Pro 等內建描述檔共用）
 STANDARD_16 = [
-    (0, 0, 0),
-    (204, 51, 51),
-    (51, 204, 51),
-    (204, 204, 51),
-    (51, 51, 204),
-    (204, 51, 204),
-    (51, 204, 204),
-    (204, 204, 204),
-    (128, 128, 128),
-    (255, 95, 86),
-    (90, 247, 142),
-    (243, 249, 157),
-    (87, 199, 255),
-    (255, 106, 193),
-    (154, 237, 254),
-    (255, 255, 255),
+    (0, 0, 0),          # black
+    (194, 54, 33),      # red
+    (37, 188, 36),      # green
+    (173, 173, 39),     # yellow
+    (73, 46, 225),      # blue
+    (211, 56, 211),     # magenta
+    (51, 187, 200),     # cyan
+    (203, 204, 205),    # white
+    (129, 131, 131),    # bright black
+    (255, 95, 86),      # bright red
+    (90, 247, 142),     # bright green
+    (243, 249, 157),    # bright yellow
+    (87, 199, 255),     # bright blue
+    (255, 106, 193),    # bright magenta
+    (154, 237, 254),    # bright cyan
+    (255, 255, 255),    # bright white
 ]
 
 ANSI_RE = re.compile(r"\033\[([0-9;]*)m")
@@ -67,53 +68,84 @@ def xterm256_to_rgb(n):
     return (v, v, v)
 
 
+# SGR 2（dim）在 macOS Terminal 中約以 55% 亮度呈現
+DIM_FACTOR = 0.55
+DEFAULT_FG = (203, 204, 205)
+
+
+def _apply_sgr(state, parts):
+    """套用一組 SGR 參數到 (color, bold, dim) 狀態。"""
+    color, bold, dim = state
+    i = 0
+    while i < len(parts):
+        p = parts[i]
+        if p == 0:
+            color, bold, dim = None, False, False
+        elif p == 1:
+            bold = True
+        elif p == 2:
+            dim = True
+        elif p == 22:
+            bold, dim = False, False
+        elif p == 39:
+            color = None
+        elif p == 38 and i + 2 < len(parts) and parts[i + 1] == 5:
+            color = xterm256_to_rgb(parts[i + 2])
+            i += 2
+        elif p == 38 and i + 4 < len(parts) and parts[i + 1] == 2:
+            color = (parts[i + 2], parts[i + 3], parts[i + 4])
+            i += 4
+        elif 30 <= p <= 37:
+            color = STANDARD_16[p - 30]
+        elif 90 <= p <= 97:
+            color = STANDARD_16[p - 90 + 8]
+        i += 1
+    return color, bold, dim
+
+
+def _dim_rgb(rgb):
+    return tuple(int(c * DIM_FACTOR) for c in rgb)
+
+
 def ansi_to_rgb(code):
-    """將單一 ANSI 顏色碼轉為 RGB；無法解析時回傳 None。"""
+    """將 ANSI 顏色碼（可含多個 SGR，例如 DIM + 256 色）轉為 RGB。"""
     if not code:
         return None
-    m = ANSI_RE.fullmatch(code)
-    if not m:
+    state = (None, False, False)
+    for m in ANSI_RE.finditer(code):
+        parts = [int(p) for p in m.group(1).split(";") if p]
+        state = _apply_sgr(state, parts)
+    color, _bold, dim = state
+    if color is None:
+        if dim:
+            return _dim_rgb(DEFAULT_FG)
         return None
-    parts = [int(p) for p in m.group(1).split(";") if p]
-    if not parts:
-        return None
-    if parts[0] == 38 and len(parts) >= 3 and parts[1] == 5:
-        return xterm256_to_rgb(parts[2])
-    if parts[0] == 38 and len(parts) >= 5 and parts[1] == 2:
-        return (parts[2], parts[3], parts[4])
-    if 30 <= parts[0] <= 37:
-        return STANDARD_16[parts[0] - 30]
-    if 90 <= parts[0] <= 97:
-        return STANDARD_16[parts[0] - 90 + 8]
-    return None
+    if dim:
+        color = _dim_rgb(color)
+    return color
 
 
 def parse_ansi_segments(text):
     """將含 ANSI 控制碼的字串拆成 (文字, RGB, 粗體) 片段。"""
     segments = []
     pos = 0
-    color = None
-    bold = False
+    state = (None, False, False)
     for m in ANSI_RE.finditer(text):
         if m.start() > pos:
-            segments.append((text[pos:m.start()], color, bold))
+            color, bold, dim = state
+            rgb = color if color is not None else DEFAULT_FG
+            if dim:
+                rgb = _dim_rgb(rgb)
+            segments.append((text[pos:m.start()], rgb, bold))
         parts = [int(p) for p in m.group(1).split(";") if p]
-        if not parts or parts[0] == 0:
-            color = None
-            bold = False
-        elif parts[0] == 1:
-            bold = True
-        elif parts[0] == 2:
-            pass
-        elif parts[0] == 38 and len(parts) >= 3 and parts[1] == 5:
-            color = xterm256_to_rgb(parts[2])
-        elif 30 <= parts[0] <= 37:
-            color = STANDARD_16[parts[0] - 30]
-        elif 90 <= parts[0] <= 97:
-            color = STANDARD_16[parts[0] - 90 + 8]
+        state = _apply_sgr(state, parts)
         pos = m.end()
     if pos < len(text):
-        segments.append((text[pos:], color, bold))
+        color, bold, dim = state
+        rgb = color if color is not None else DEFAULT_FG
+        if dim:
+            rgb = _dim_rgb(rgb)
+        segments.append((text[pos:], rgb, bold))
     return segments
 
 
@@ -394,7 +426,7 @@ def main(argv=None):
     playback_fps = args.fps * args.speed
     vf = (
         "split[s0][s1];"
-        "[s0]palettegen=max_colors=128:stats_mode=diff[p];"
+        "[s0]palettegen=max_colors=256:stats_mode=diff[p];"
         "[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
     )
     cmd = [
